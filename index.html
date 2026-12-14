@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>機翼結冰模擬 Icing Accretion</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0a1622;color:#e6f2fb}
+header{padding:20px 16px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:1.55rem}.sub{color:#9db8cc;margin-top:6px;line-height:1.6}
+main{max-width:1100px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+.card{background:#102233;border:1px solid #21425e;border-radius:14px;padding:16px}
+.grid{display:grid;gap:14px}@media(min-width:860px){.grid{grid-template-columns:330px 1fr}}
+label{display:block;font-size:.9rem;color:#c3d9ea;margin:12px 0 4px}label b{float:right;color:#7dd3fc}
+input[type=range]{width:100%;accent-color:#38bdf8}canvas{width:100%;height:auto;background:#071220;border-radius:10px;display:block}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-top:12px}
+.stat{background:#0a1a2c;border-radius:10px;padding:10px}.stat small{color:#84a3ba;display:block}.stat strong{font-size:1.1rem;color:#bae6fd}
+.good{color:#4ade80}.warn{color:#fbbf24}.bad{color:#f87171}#verdict{line-height:1.7}
+footer{max-width:1100px;margin:auto;padding:0 16px 30px;color:#84a3ba;font-size:.85rem;line-height:1.7}
+code{color:#7dd3fc}
+</style>
+</head>
+<body>
+<header>
+<h1>🧊 機翼結冰模擬 <span style="color:#7dd3fc">Icing Accretion</span></h1>
+<p class="sub">過冷水滴撞擊效率、霧淞（rime）／明冰（glaze）生長熱力學，以及結冰後升力／阻力退化的耦合模擬。冷而乾 → 水滴瞬間凍結成霧淞；接近 0°C 且含水量高 → 只有部分凍結、其餘向後流動形成危險的明冰冰角。</p>
+</header>
+<main>
+<div class="grid">
+<section class="card">
+<h2>雲中條件與翼型</h2>
+<label>外界溫度 OAT <b id="v-temp"></b></label><input id="temp" type="range" min="-30" max="2" step="1" value="-8">
+<label>液態含水量 LWC <b id="v-lwc"></b></label><input id="lwc" type="range" min="0.05" max="2" step="0.05" value="0.6">
+<label>水滴中值體積直徑 MVD <b id="v-mvd"></b></label><input id="mvd" type="range" min="5" max="100" step="5" value="25">
+<label>飛行速度 <b id="v-vel"></b></label><input id="vel" type="range" min="30" max="160" step="5" value="80">
+<label>翼弦長 <b id="v-chord"></b></label><input id="chord" type="range" min="0.5" max="4" step="0.1" value="1.5">
+<label>暴露時間 <b id="v-dur"></b></label><input id="dur" type="range" min="1" max="60" step="1" value="15">
+<label>迎角 α <b id="v-alpha"></b></label><input id="alpha" type="range" min="-2" max="16" step="0.5" value="6">
+<p class="sub">模型：慣性參數 K = ρ<sub>w</sub>d²V/(18μc) 決定撞擊效率 β₀；Messinger 簡化熱平衡決定凍結分率 n；冰厚生長 dh/dt = LWC·V·β₀·n<sub>eff</sub>/ρ<sub>ice</sub>（含部分向後流動水在冰角區凍結）；氣動退化以冰厚經驗式耦合。</p>
+</section>
+<section class="card">
+<h2>翼型結冰形狀（放大顯示）與生長曲線</h2>
+<canvas id="cv" width="720" height="460"></canvas>
+<div class="stats" id="stats"></div>
+<p id="verdict"></p>
+</section>
+</div>
+<section class="card">
+<h2>判讀</h2>
+<p>凍結分率 <code>n → 1</code> 為霧淞（rime）：水滴在撞擊點立即凍結，冰形貼合前緣、密度較低。<code>n ≪ 1</code> 為明冰（glaze）：未凍水向後流動，在撞擊區邊緣凍成冰角（horn），對升力的破壞遠大於同等厚度的霧淞。溫度高於 0°C 時本模型不結冰。</p>
+</section>
+</main>
+<footer>
+<p><strong>免責聲明：</strong>本網站為非營利教育用途。撞擊效率、凍結分率、冰密度與氣動退化皆為簡化模型／示意教學近似，不代表任何真實機型的結冰包線或除冰能力，不可作為飛行決策依據；實際結冰條件與程序請以飛行手冊與官方氣象資料為準。</p>
+</footer>
+<script>
+"use strict";
+function clamp(x,a,b){return Math.max(a,Math.min(b,x));}
+var RHO_W=1000, LF=3.34e5; // water density kg/m3, latent heat of fusion J/kg
+function airViscosity(tempC){ // Sutherland-lite linear approx around 0 C
+  return 1.71e-5*(1+0.0028*(tempC==null?-10:tempC)+0.028);
+}
+// Droplet inertia parameter K (dimensionless).
+function inertiaParameter(p){
+  p=p||{};var d=(p.mvdUm==null?25:p.mvdUm)*1e-6, V=p.V==null?80:p.V, c=p.chord==null?1.5:p.chord;
+  return RHO_W*d*d*V/(18*airViscosity(p.tempC)*c);
+}
+// Stagnation collection efficiency beta0: empirical saturating fit in K (teaching model).
+function collectionEfficiency(p){
+  var K=inertiaParameter(p);
+  return clamp(K/(K+0.12),0,0.95);
+}
+// Messinger-style freezing fraction n in [0,1]: convective cooling vs latent heat release.
+function freezingFraction(p){
+  p=p||{};var T=p.tempC==null?-8:p.tempC;
+  if(T>=0)return 0;
+  var V=p.V==null?80:p.V, lwc=(p.lwc==null?0.6:p.lwc)/1000; // g/m3 -> kg/m3
+  var beta=collectionEfficiency(p);
+  var mdot=lwc*V*beta;                       // kg/m2/s collected at stagnation
+  if(mdot<=0)return 1;
+  var h=12*Math.pow(V,0.8);                  // leading-edge heat transfer coeff, W/m2/K (fit)
+  var recovery=0.35*V*V/(2*1005);           // kinetic heating, partial
+  var dT=Math.max(0.2,-T-recovery);
+  var qCool=h*dT;                            // W/m2 removable
+  return clamp(qCool/(mdot*LF),0,1);
+}
+function iceType(n,tempC){
+  if(tempC>=0)return "none";
+  if(n>=0.8)return "rime";
+  if(n<=0.4)return "glaze";
+  return "mixed";
+}
+// Ice density kg/m3: cold porous rime lighter, glaze near solid ice.
+function iceDensity(p){
+  p=p||{};var T=p.tempC==null?-8:p.tempC, n=freezingFraction(p);
+  return clamp(917-350*n*clamp(-T/20,0,1),450,917);
+}
+// Effective fraction contributing to max (stagnation/horn) thickness: the part
+// freezing on impact plus ~35% of runback that freezes in the horn zone.
+// Without the runback term, heat-limited glaze thickness would saturate with LWC.
+function effectiveFreezingFraction(p){
+  var n=freezingFraction(p);return n+0.35*(1-n);
+}
+// Stagnation/horn ice growth rate, m/s of thickness.
+function growthRateMs(p){
+  p=p||{};var T=p.tempC==null?-8:p.tempC;if(T>=0)return 0;
+  var V=p.V==null?80:p.V, lwc=(p.lwc==null?0.6:p.lwc)/1000;
+  return lwc*V*collectionEfficiency(p)*effectiveFreezingFraction(p)/iceDensity(p);
+}
+// Total collected ice mass rate kg/m2/s (runback assumed to freeze downstream).
+function massRateKgM2s(p){
+  p=p||{};if((p.tempC==null?-8:p.tempC)>=0)return 0;
+  var V=p.V==null?80:p.V, lwc=(p.lwc==null?0.6:p.lwc)/1000;
+  return lwc*V*collectionEfficiency(p);
+}
+// Aerodynamic degradation vs stagnation ice thickness (mm). Empirical teaching fit.
+function aeroDegradation(thickMm,type){
+  var h=Math.max(0,thickMm), horn=(type==="glaze")?1.5:(type==="mixed"?1.2:1.0);
+  var sev=Math.pow(h,0.9)*horn;
+  var clMaxFactor=1/(1+0.045*sev);
+  var cdFactor=1+0.11*sev;
+  return {clMaxFactor:clMaxFactor,cdFactor:cdFactor,
+    stallSpeedFactor:1/Math.sqrt(clMaxFactor),
+    clMaxClean:1.5,clMaxIced:1.5*clMaxFactor};
+}
+function liftDrag(alphaDeg,thickMm,type){
+  var deg=aeroDegradation(thickMm,type);
+  var a=0.105; // lift slope per deg, clean
+  var cl=clamp(a*(alphaDeg+1.5)*(0.55+0.45*deg.clMaxFactor),-0.6,deg.clMaxIced);
+  var cd0=0.008*deg.cdFactor, k=0.045;
+  return {cl:cl,cd:cd0+k*cl*cl,clMaxFactor:deg.clMaxFactor,cdFactor:deg.cdFactor};
+}
+function simulate(p){
+  p=p||{};var durMin=p.durationMin==null?15:p.durationMin;
+  var n=freezingFraction(p), type=iceType(n,p.tempC==null?-8:p.tempC);
+  var rate=growthRateMs(p), mRate=massRateKgM2s(p);
+  var steps=Math.max(2,Math.round(durMin*2)), series=[];
+  for(var i=0;i<=steps;i++){
+    var tSec=durMin*60*i/steps;
+    series.push({tMin:tSec/60,thickMm:rate*tSec*1000,massKgM2:mRate*tSec});
+  }
+  var last=series[series.length-1];
+  var deg=aeroDegradation(last.thickMm,type);
+  return {K:inertiaParameter(p),beta0:collectionEfficiency(p),freezingFraction:n,type:type,
+    iceDensity:iceDensity(p),growthMmPerMin:rate*1000*60,series:series,
+    finalThickMm:last.thickMm,finalMassKgM2:last.massKgM2,degradation:deg,
+    liftDrag:liftDrag(p.alphaDeg==null?6:p.alphaDeg,last.thickMm,type),
+    cleanLiftDrag:liftDrag(p.alphaDeg==null?6:p.alphaDeg,0,"none")};
+}
+// NACA 0012 half-thickness at x/c.
+function nacaHalf(x){return 5*0.12*(0.2969*Math.sqrt(Math.max(0,x))-0.126*x-0.3516*x*x+0.2843*x*x*x-0.1015*x*x*x*x);}
+var state={result:null};
+function $(id){return document.getElementById(id);}
+function params(){return {tempC:+$("temp").value,lwc:+$("lwc").value,mvdUm:+$("mvd").value,
+  V:+$("vel").value,chord:+$("chord").value,durationMin:+$("dur").value,alphaDeg:+$("alpha").value};}
+var TYPE_ZH={rime:"霧淞 Rime",glaze:"明冰 Glaze",mixed:"混合冰 Mixed",none:"不結冰"};
+function draw(r,p){
+  var cv=$("cv");if(!cv)return;var ctx=null;
+  try{ctx=cv.getContext&&cv.getContext("2d");}catch(e){ctx=null;}
+  if(!ctx)return;
+  var W=cv.width,H=cv.height;ctx.clearRect(0,0,W,H);
+  // Airfoil + ice (leading edge exaggerated)
+  var ox=70,oy=150,scale=520;
+  function X(x){return ox+x*scale;} function Y(y){return oy-y*scale;}
+  var iceC=clamp(r.finalThickMm/1000/p.chord,0,0.08)*6; // exaggerated x6, capped
+  ctx.beginPath();
+  for(var i=0;i<=60;i++){var x=i/60,y=nacaHalf(x)+iceC*Math.exp(-Math.pow(x/0.045,2))*(r.type==="glaze"?0.55:1)
+      +(r.type==="glaze"?iceC*0.8*Math.exp(-Math.pow((x-0.055)/0.02,2)):0);
+    i?ctx.lineTo(X(x),Y(y)):ctx.moveTo(X(x),Y(y));}
+  for(var j=60;j>=0;j--){var x2=j/60,y2=-nacaHalf(x2)-iceC*Math.exp(-Math.pow(x2/0.045,2))*(r.type==="glaze"?0.55:1)
+      -(r.type==="glaze"?iceC*0.8*Math.exp(-Math.pow((x2-0.055)/0.02,2)):0);
+    ctx.lineTo(X(x2),Y(y2));}
+  ctx.closePath();ctx.fillStyle="#334155";ctx.fill();
+  // ice cap highlight
+  ctx.beginPath();
+  for(var k=0;k<=24;k++){var x3=k/24*0.16,y3=nacaHalf(x3)+iceC*Math.exp(-Math.pow(x3/0.045,2));
+    k?ctx.lineTo(X(x3),Y(y3)):ctx.moveTo(X(x3),Y(y3));}
+  ctx.strokeStyle="#bae6fd";ctx.lineWidth=Math.max(2,iceC*scale*0.7);ctx.stroke();ctx.lineWidth=1;
+  ctx.fillStyle="#9db8cc";ctx.font="13px sans-serif";
+  ctx.fillText("NACA 0012 + 前緣冰形（厚度放大 6× 顯示）· "+TYPE_ZH[r.type],ox,34);
+  ctx.fillText("氣流 →",ox,oy+64);
+  // Growth curve
+  var gx=70,gy=H-50,gw=W-140,gh=130;
+  ctx.strokeStyle="#2b4a66";ctx.beginPath();ctx.moveTo(gx,gy-gh);ctx.lineTo(gx,gy);ctx.lineTo(gx+gw,gy);ctx.stroke();
+  var maxT=r.series[r.series.length-1].tMin||1,maxH=Math.max(1,r.finalThickMm);
+  ctx.strokeStyle="#38bdf8";ctx.lineWidth=2.5;ctx.beginPath();
+  r.series.forEach(function(s,i){var x=gx+s.tMin/maxT*gw,y=gy-s.thickMm/maxH*gh;
+    i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();ctx.lineWidth=1;
+  ctx.fillStyle="#9db8cc";
+  ctx.fillText("駐點冰厚 (mm) vs 時間 (min)："+r.finalThickMm.toFixed(1)+" mm / "+maxT+" min",gx,gy-gh-10);
+}
+function render(){
+  var p=params(),r=simulate(p);state.result=r;
+  $("v-temp").textContent=p.tempC+" °C";$("v-lwc").textContent=p.lwc.toFixed(2)+" g/m³";
+  $("v-mvd").textContent=p.mvdUm+" µm";$("v-vel").textContent=p.V+" m/s";
+  $("v-chord").textContent=p.chord.toFixed(1)+" m";$("v-dur").textContent=p.durationMin+" min";
+  $("v-alpha").textContent=p.alphaDeg+"°";
+  draw(r,p);
+  var d=r.degradation;
+  var cards=[["慣性參數 K",r.K.toFixed(3)],["撞擊效率 β₀",r.beta0.toFixed(3)],
+    ["凍結分率 n",r.freezingFraction.toFixed(2)],["冰型",TYPE_ZH[r.type]],
+    ["冰密度",Math.round(r.iceDensity)+" kg/m³"],["生長率",r.growthMmPerMin.toFixed(2)+" mm/min"],
+    ["最終冰厚",r.finalThickMm.toFixed(1)+" mm"],["冰質量",r.finalMassKgM2.toFixed(2)+" kg/m²"],
+    ["CLmax 變化","−"+Math.round((1-d.clMaxFactor)*100)+"%"],
+    ["阻力變化","+"+Math.round((d.cdFactor-1)*100)+"%"],
+    ["失速速度","+"+Math.round((d.stallSpeedFactor-1)*100)+"%"],
+    ["目前 CL / CD",r.liftDrag.cl.toFixed(2)+" / "+r.liftDrag.cd.toFixed(3)]];
+  $("stats").innerHTML=cards.map(function(c){return '<div class="stat"><small>'+c[0]+"</small><strong>"+c[1]+"</strong></div>";}).join("");
+  var v=$("verdict"),loss=(1-d.clMaxFactor)*100;
+  if(r.type==="none")v.innerHTML='<span class="good"><strong>溫度不低於 0°C：不結冰。</strong></span>';
+  else if(loss>25)v.innerHTML='<span class="bad"><strong>嚴重退化：CLmax 下降 '+loss.toFixed(0)+'%，失速速度上升 '+Math.round((d.stallSpeedFactor-1)*100)+' %。</strong></span>'+(r.type==="glaze"?"明冰冰角是主因——同等冰厚下比霧淞更危險。":"應立即離開結冰條件並啟用防／除冰。");
+  else if(loss>8)v.innerHTML='<span class="warn"><strong>明顯退化：CLmax 下降 '+loss.toFixed(0)+'%。</strong></span>縮短暴露時間或改變高度離開雲層。';
+  else v.innerHTML='<span class="good"><strong>輕微結冰：CLmax 下降 '+loss.toFixed(0)+'%。</strong></span>持續監控，冰厚隨時間線性累積。';
+}
+["temp","lwc","mvd","vel","chord","dur","alpha"].forEach(function(id){$(id).addEventListener("input",render);});
+render();
+window.__app={inertiaParameter:inertiaParameter,collectionEfficiency:collectionEfficiency,
+  freezingFraction:freezingFraction,effectiveFreezingFraction:effectiveFreezingFraction,iceType:iceType,iceDensity:iceDensity,
+  growthRateMs:growthRateMs,massRateKgM2s:massRateKgM2s,aeroDegradation:aeroDegradation,
+  liftDrag:liftDrag,simulate:simulate,nacaHalf:nacaHalf,state:state,render:render};
+</script>
+</body>
+</html>
